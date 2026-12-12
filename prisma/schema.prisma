@@ -1,0 +1,49 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String        @id @default(uuid()) @db.VarChar(36)
+  email        String        @unique @db.VarChar(320)
+  passwordHash String        @map("password_hash")
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  sessions     Session[]
+  agents       Agent[]
+  @@map("users")
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  userId    String   @map("user_id") @db.VarChar(36)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  details   Json
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@map("sessions")
+}
+
+model Agent {
+  id              String      @id @default(uuid()) @db.VarChar(36)
+  userId          String      @map("user_id") @db.VarChar(36)
+  name            String      @db.VarChar(200)
+  instructionPath String      @map("instruction_path")
+  config          Json
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  user            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  executions      Execution[]
+  @@map("agents")
+}
+
+model Execution {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  agentId   String   @map("agent_id") @db.VarChar(36)
+  status    String   @default("awaiting_approval") @db.VarChar(32)
+  runPath   String   @map("run_path")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  agent     Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  @@map("executions")
+}

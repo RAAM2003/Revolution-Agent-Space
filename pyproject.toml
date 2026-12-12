@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "revolution-agent-space"
+version = "0.1.0"
+description = "A local-first workspace for creating and running AI agents"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115", "uvicorn[standard]>=0.30", "pydantic-settings>=2.5",
+  "passlib[bcrypt]>=1.7", "python-jose[cryptography]>=3.3", "python-multipart>=0.0.9", "email-validator>=2.2",
+  "openai>=1.50", "langchain-core>=0.3", "langgraph>=0.2",
+  "celery[redis]>=5.4", "redis>=5.0", "sqlalchemy>=2.0", "psycopg[binary]>=3.2", "alembic>=1.13"
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
