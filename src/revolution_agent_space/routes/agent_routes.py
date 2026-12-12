@@ -16,7 +16,14 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 @router.get("")
 def list_agents(user_id: str = Depends(get_current_user)):
     root = storage.user_dir(user_id) / "agents"
-    return [storage.read(p / "agent.json", {}) for p in root.iterdir() if p.is_dir() and (p / "agent.json").exists()] if root.exists() else []
+    if not root.exists():
+        return []
+    agents = []
+    for path in root.iterdir():
+        if path.is_dir() and (path / "agent.json").exists():
+            agent = storage.read(path / "agent.json", {})
+            agents.append({k: v for k, v in agent.items() if k != "api_key"} | {"has_api_key": bool(agent.get("api_key"))})
+    return agents
 
 
 @router.post("")

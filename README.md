@@ -4,13 +4,15 @@ Local-first agent workspace. PostgreSQL stores structured accounts, sessions, ag
 
 ## Start locally
 
-1. `cp .env.example .env` and set `APP_SECRET_KEY` plus any model provider settings.
+1. `cp env.example .env` and set `APP_SECRET_KEY` plus any model provider settings.
 2. `docker compose up -d db redis pgadmin` (pgAdmin: http://localhost:5050, login `admin@local.test` / `admin`).
 3. `pip install -e .`
 4. `alembic upgrade head`
-5. In separate terminals run `uvicorn revolution_agent_space.main:app --app-dir src --reload` and `celery -A revolution_agent_space.core.queue.celery worker --loglevel=info`.
+5. In separate terminals run `./to_run/web.sh` and `./to_run/worker.sh`.
 
-Open http://localhost:8000. Register, create an agent, review and edit its proposed todo list, then start its run. Keep provider API keys private; they are stored in the local agent JSON file and are never returned by the API.
+Open http://localhost:8001. This local setup uses port 8001 for the web app and host port 6380 for its Redis container. Register, create an agent, review and edit its proposed todo list, then start its run. Keep provider API keys private; they are stored in the local agent JSON file and are never returned by the API.
+
+New agents use the local inference service by default: `INFERENCE_BASE_URL=http://127.0.0.1:8000` and `INFERENCE_MODEL=llama-3.2-3b-instruct`. Agent execution submits `POST /v1/jobs` and polls the job status, so the inference service's own Celery worker runs its `inference.chat` task. Keep that service API and its Celery worker running; the inference service uses its Redis on 6379, while this app's worker queue uses Redis on 6380.
 
 Prisma schema is included for compatible tooling and schema inspection. Alembic is the migration runner used by the Python app.
 
