@@ -16,7 +16,36 @@ def append_event(run_dir: Path, event: str, data: dict) -> None:
         stream.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
-async def _local_inference(agent: dict, todo: dict, run_dir: Path) -> str:
+def prompt_tool_context(user_id: str, agent: dict) -> str:
+    """Load only this user's selected prompt tools; no uploaded code is executed."""
+    builtin_ids = {"htn_planner", "documents"}
+    selected = agent.get("tools", [])
+    if not isinstance(selected, list):
+        return ""
+    root = storage.user_dir(user_id) / "tools"
+    definitions = []
+    for tool_id in selected:
+        if not isinstance(tool_id, str) or tool_id in builtin_ids:
+            continue
+        tool = storage.read(root / f"{storage.safe(tool_id)}.json")
+        if not tool or tool.get("id") != tool_id or tool.get("kind") != "prompt":
+            continue
+        definitions.append(tool)
+        if len(definitions) >= 8:
+            break
+    if not definitions:
+        return ""
+    sections = ["Reusable custom tool guidance (prompt instructions; these tools do not execute external actions):"]
+    for tool in definitions:
+        sections.append(
+            f"\nTool: {tool.get('name', 'Custom tool')}\n"
+            f"Purpose: {tool.get('description', '')}\n"
+            f"Instructions: {tool.get('instruction', '')}"
+        )
+    return "\n".join(sections)
+
+
+async def _local_inference(agent: dict, todo: dict, run_dir: Path, system_prompt: str) -> str:
     """Submit a job to the local inference API; its Celery worker runs inference.chat."""
     base_url = settings.inference_base_url.rstrip("/")
     headers = {"Cookie": settings.inference_auth_cookie} if settings.inference_auth_cookie else {}
@@ -25,7 +54,7 @@ async def _local_inference(agent: dict, todo: dict, run_dir: Path) -> str:
         response = await client.post("/v1/jobs", json={
             "model": settings.inference_model,
             "messages": [
-                {"role": "system", "content": agent.get("instruction", "")},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Work on this task: {todo['text']}\nAgent context: {agent.get('instruction', '')}"},
             ],
             "max_tokens": settings.inference_max_tokens,
@@ -81,6 +110,10 @@ async def _run(user_id: str, agent_id: str, run_id: str) -> None:
     use_local_inference = provider == "local-inference" or (
         provider == "custom" and not base_url and not api_key and not model
     )
+    tool_context = prompt_tool_context(user_id, agent)
+    system_prompt = agent.get("instruction", "")
+    if tool_context:
+        system_prompt = f"{system_prompt}\n\n{tool_context}".strip()
     try:
         client = None if use_local_inference else AsyncOpenAI(api_key=api_key or "not-configured", base_url=base_url or None)
         for todo in plan["todos"]:
@@ -88,10 +121,10 @@ async def _run(user_id: str, agent_id: str, run_id: str) -> None:
                 continue
             append_event(run_dir, "todo_started", {"id": todo["id"], "text": todo["text"]})
             if use_local_inference:
-                result = await _local_inference(agent, todo, run_dir)
+                result = await _local_inference(agent, todo, run_dir, system_prompt)
             else:
                 response = await client.chat.completions.create(model=model or "", messages=[
-                    {"role": "system", "content": agent.get("instruction", "")},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": f"Work on this task: {todo['text']}\nAgent context: {agent.get('instruction', '')}"}
                 ])
                 result = response.choices[0].message.content or ""

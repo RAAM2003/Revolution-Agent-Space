@@ -14,6 +14,8 @@ Open http://localhost:8001. This local setup uses port 8001 for the web app and 
 
 New agents use the local inference service by default: `INFERENCE_BASE_URL=http://127.0.0.1:8000` and `INFERENCE_MODEL=llama-3.2-3b-instruct`. Agent execution submits `POST /v1/jobs` and polls the job status, so the inference service's own Celery worker runs its `inference.chat` task. Keep that service API and its Celery worker running; the inference service uses its Redis on 6379, while this app's worker queue uses Redis on 6380.
 
+Custom tools are reusable prompt instructions you define and attach to an agent. The selected instructions are added to each model request. They do not execute code, call arbitrary URLs, or cause external side effects; executable tools should be added later behind explicit permissions and sandboxing.
+
 Prisma schema is included for compatible tooling and schema inspection. Alembic is the migration runner used by the Python app.
 
 ## Application layout

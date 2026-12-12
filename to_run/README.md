@@ -71,6 +71,9 @@ inference service must be running in its local development mode for
 unauthenticated localhost requests, or set `INFERENCE_AUTH_COOKIE` to a valid
 session Cookie header value if its API requires authentication.
 
+Custom tools created in this app are reusable prompt instructions. They shape
+model responses but do not run uploaded code or make external API calls.
+
 ## Check services
 
 ```bash
