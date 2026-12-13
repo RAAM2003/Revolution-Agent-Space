@@ -13,6 +13,10 @@ class AgentCreate(BaseModel):
     graph: dict = Field(default_factory=dict)
 
 
+class AgentUpdate(AgentCreate):
+    api_key: str = ""
+
+
 class PlanUpdate(BaseModel):
     todos: list[dict]
 

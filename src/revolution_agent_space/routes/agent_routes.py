@@ -6,7 +6,7 @@ from revolution_agent_space.core import storage
 from revolution_agent_space.core.database import SessionLocal
 from revolution_agent_space.models.db import Agent as AgentRecord
 from revolution_agent_space.models.db import Execution
-from revolution_agent_space.models.schemas import AgentCreate
+from revolution_agent_space.models.schemas import AgentCreate, AgentUpdate
 from revolution_agent_space.routes.deps import get_current_user
 from revolution_agent_space.services.graph_service import compile_graph
 
@@ -47,6 +47,27 @@ def get_agent(agent_id: str, user_id: str = Depends(get_current_user)):
     if not agent:
         raise HTTPException(404, "Agent not found")
     return {k: v for k, v in agent.items() if k != "api_key"} | {"has_api_key": bool(agent.get("api_key"))}
+
+
+@router.put("/{agent_id}")
+def update_agent(agent_id: str, body: AgentUpdate, user_id: str = Depends(get_current_user)):
+    path = storage.agent_dir(user_id, agent_id) / "agent.json"
+    agent = storage.read(path)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    values = body.model_dump()
+    if not values["api_key"]:
+        values["api_key"] = agent.get("api_key", "")
+    updated = {**agent, **values, "id": agent_id}
+    storage.write(path, updated)
+    storage.write(storage.agent_dir(user_id, agent_id) / "instruction.md", {"instruction": updated["instruction"]})
+    with SessionLocal() as db:
+        record = db.get(AgentRecord, agent_id)
+        if record:
+            record.name = updated["name"]
+            record.config = {k: v for k, v in updated.items() if k not in {"api_key", "instruction"}}
+            db.commit()
+    return {k: v for k, v in updated.items() if k != "api_key"} | {"has_api_key": bool(updated.get("api_key"))}
 
 
 @router.delete("/{agent_id}")
