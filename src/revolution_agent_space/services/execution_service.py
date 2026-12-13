@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 from datetime import datetime, timezone
 from ipaddress import ip_address
@@ -13,7 +14,8 @@ from revolution_agent_space.core.config import settings
 
 
 def append_event(run_dir: Path, event: str, data: dict) -> None:
-    line = {"event": event, "data": data, "time": datetime.now(timezone.utc).isoformat()}
+    attempt = storage.read(run_dir / "run.json", {}).get("attempt", 1)
+    line = {"event": event, "data": data, "time": datetime.now(timezone.utc).isoformat(), "attempt": attempt}
     with (run_dir / "events.jsonl").open("a", encoding="utf-8") as stream:
         import json
         stream.write(json.dumps(line, ensure_ascii=False) + "\n")
@@ -46,6 +48,47 @@ def prompt_tool_context(user_id: str, agent: dict) -> str:
             f"Instructions: {tool.get('instruction', '')}"
         )
     return "\n".join(sections)
+
+
+def run_context(run_dir: Path) -> str:
+    input_data = storage.read(run_dir / "input.json", {})
+    prompt = input_data.get("prompt", "")
+    sections = [f"User request for this execution:\n{prompt}" if prompt else ""]
+    allowed = {".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".xml", ".toml", ".sh", ".sql", ".diff", ".patch"}
+    total = 0
+    for path in sorted((run_dir / "context").rglob("*") if (run_dir / "context").exists() else []):
+        if not path.is_file() or total >= 60_000:
+            continue
+        try:
+            if path.suffix.lower() == ".pdf":
+                from pypdf import PdfReader
+                content = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(path.read_bytes())).pages)
+            elif path.suffix.lower() in allowed:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            else:
+                continue
+        except Exception:
+            continue
+        content = content[: max(0, 60_000 - total)]
+        if content:
+            sections.append(f"\nUploaded context file: {path.relative_to(run_dir / 'context')}\n{content}")
+            total += len(content)
+    return "\n\n".join(section for section in sections if section)
+
+
+class ExecutionStopped(Exception):
+    pass
+
+
+def check_stop_requested(run_dir: Path) -> None:
+    if storage.read(run_dir / "control.json", {}).get("action") == "stop":
+        raise ExecutionStopped("Execution stopped at the user's request")
+
+
+def steering_context(run_dir: Path) -> str:
+    messages = storage.read(run_dir / "steering.json", {}).get("messages", [])
+    recent = [str(item.get("message", "")).strip() for item in messages[-10:] if item.get("message")]
+    return "\n".join(recent)
 
 
 def _is_inference_endpoint(base_url: str) -> bool:
@@ -105,6 +148,7 @@ async def _local_inference(agent: dict, todo: dict, run_dir: Path, system_prompt
         data_lines: list[str] = []
 
         def consume_sse_data(data: str) -> bool:
+            check_stop_requested(run_dir)
             if data == "[DONE]":
                 return True
             payload = json.loads(data)
@@ -158,23 +202,36 @@ async def _run(user_id: str, agent_id: str, run_id: str) -> None:
         provider == "custom" and not base_url and not api_key and not model
     ) or (provider == "custom" and _is_inference_endpoint(base_url))
     tool_context = prompt_tool_context(user_id, agent)
-    system_prompt = agent.get("instruction", "")
-    if tool_context:
-        system_prompt = f"{system_prompt}\n\n{tool_context}".strip()
+    agent_context = "\n".join(part for part in [
+        agent.get("instruction", ""),
+        f"Purpose: {agent.get('purpose')}" if agent.get("purpose") else "",
+        f"Audience: {agent.get('audience')}" if agent.get("audience") else "",
+        f"Preferred output: {agent.get('output_format')}" if agent.get("output_format") else "",
+        f"Constraints: {agent.get('constraints')}" if agent.get("constraints") else "",
+    ] if part)
+    context = run_context(run_dir)
+    system_prompt = "\n\n".join(part for part in [agent_context, tool_context, context,
+        "When asked to propose file changes, produce a unified git diff and clearly label it as a proposed change. Do not claim files were changed unless they were actually changed."] if part)
     try:
         client = None if use_local_inference else AsyncOpenAI(api_key=api_key or "not-configured", base_url=base_url or None)
         for todo in plan["todos"]:
             if todo.get("done"):
                 continue
+            check_stop_requested(run_dir)
+            current_steering = steering_context(run_dir)
+            task_prompt = system_prompt
+            if current_steering:
+                task_prompt = f"{task_prompt}\n\nUser steering for the next task:\n{current_steering}"
             append_event(run_dir, "todo_started", {"id": todo["id"], "text": todo["text"]})
             if use_local_inference:
-                result = await _local_inference(agent, todo, run_dir, system_prompt)
+                result = await _local_inference(agent, todo, run_dir, task_prompt)
             else:
                 response = await client.chat.completions.create(model=model or "", messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": task_prompt},
                     {"role": "user", "content": f"Work on this task: {todo['text']}\nAgent context: {agent.get('instruction', '')}"}
                 ])
                 result = response.choices[0].message.content or ""
+            check_stop_requested(run_dir)
             artifact = run_dir / "artifacts" / f"{todo['id']}.md"
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.write_text(result, encoding="utf-8")
@@ -184,16 +241,27 @@ async def _run(user_id: str, agent_id: str, run_id: str) -> None:
             append_event(run_dir, "todo_completed", {"id": todo["id"], "artifact": todo["artifact"]})
             append_event(run_dir, "artifact", {"path": todo["artifact"], "name": artifact.name})
         append_event(run_dir, "status", {"status": "completed"})
-        storage.write(run_dir / "run.json", {"id": run_id, "status": "completed"})
+        run_record = storage.read(run_dir / "run.json", {})
+        storage.write(run_dir / "run.json", {**run_record, "id": run_id, "status": "completed"})
         with SessionLocal() as db:
             record=db.get(Execution, run_id)
             if record: record.status="completed"; db.commit()
+    except ExecutionStopped as exc:
+        append_event(run_dir, "status", {"status": "stopped", "message": str(exc)})
+        run_record = storage.read(run_dir / "run.json", {})
+        storage.write(run_dir / "run.json", {**run_record, "id": run_id, "status": "stopped"})
+        with SessionLocal() as db:
+            record = db.get(Execution, run_id)
+            if record:
+                record.status = "stopped"
+                db.commit()
     except Exception as exc:
         message = (f"Cannot connect to the inference service at {settings.inference_base_url}. "
                    "Start its API server and confirm the configured URL.") if isinstance(exc, httpx.ConnectError) else str(exc)
         append_event(run_dir, "error", {"message": message})
         append_event(run_dir, "status", {"status": "failed"})
-        storage.write(run_dir / "run.json", {"id": run_id, "status": "failed", "error": message})
+        run_record = storage.read(run_dir / "run.json", {})
+        storage.write(run_dir / "run.json", {**run_record, "id": run_id, "status": "failed", "error": message})
         with SessionLocal() as db:
             record=db.get(Execution, run_id)
             if record: record.status="failed"; db.commit()

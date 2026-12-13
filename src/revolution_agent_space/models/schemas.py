@@ -5,6 +5,11 @@ from pydantic import BaseModel, Field
 class AgentCreate(BaseModel):
     name: str
     instruction: str
+    purpose: str = ""
+    audience: str = ""
+    output_format: str = ""
+    constraints: str = ""
+    additional_instructions: str = ""
     provider: str = "local-inference"
     api_key: str = ""
     base_url: str = ""
@@ -19,6 +24,10 @@ class AgentUpdate(AgentCreate):
 
 class PlanUpdate(BaseModel):
     todos: list[dict]
+
+
+class FollowupInput(BaseModel):
+    message: str = Field(min_length=1, max_length=12000)
 
 
 class ToolCreate(BaseModel):
