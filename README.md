@@ -2,17 +2,26 @@
 
 Local-first agent workspace. PostgreSQL stores structured accounts, sessions, agent metadata, and run indexes. Each agent's instructions, graph, todos, event log, and artifacts are kept as files under `.data/users/<user-id>/agents/<agent-id>/`. Celery workers consume long-running executions from Redis so multiple agents can run at once.
 
-## Start locally
+## Start the full stack with Docker
 
-1. `cp env.example .env` and set `APP_SECRET_KEY` plus any model provider settings.
-2. `docker compose up -d db redis pgadmin` (pgAdmin: http://localhost:5050, login `admin@local.test` / `admin`).
-3. `pip install -e .`
-4. `alembic upgrade head`
-5. In separate terminals run `./to_run/web.sh` and `./to_run/worker.sh`.
+1. Copy `env.example` to `.env` if needed. Set a private `APP_SECRET_KEY`.
+2. Start the inference stack first so its shared Docker network exists. See [the inference Docker instructions](../localinference1.0/inference-engine-/README.md#run-the-api-worker-and-redis-in-docker). Set inference `APP_ENV=production`, sign in to it, create a service key in the account menu, and put that key in Revolution's `INFERENCE_API_KEY` setting.
+3. From this project directory, run:
 
-Open http://localhost:8001. This local setup uses port 8001 for the web app and host port 6380 for its Redis container. Register, create an agent, review and edit its proposed todo list, then start its run. Keep provider API keys private; they are stored in the local agent JSON file and are never returned by the API.
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   ```
 
-New agents use the local inference service by default: `INFERENCE_BASE_URL=http://127.0.0.1:8000` and `INFERENCE_MODEL=llama-3.2-3b-instruct`. Agent execution submits `POST /v1/jobs` and polls the job status, so the inference service's own Celery worker runs its `inference.chat` task. Keep that service API and its Celery worker running; the inference service uses its Redis on 6379, while this app's worker queue uses Redis on 6380.
+Compose starts PostgreSQL, Redis, runs Alembic migrations, then starts the web app and Celery worker. Open http://localhost:8001 in your browser. Follow logs with `docker compose logs -f web worker`. pgAdmin is optional: start it with `docker compose --profile tools up -d pgadmin` (http://localhost:5050, login `admin@local.test` / `admin`).
+
+This local setup publishes the web app on port 8001 and Redis on port 6380. Set `APP_PORT` in `.env` if port 8001 is occupied. PostgreSQL stores accounts, sessions, agent metadata, and run indexes; agent files and event logs persist in `.data`, and Compose Redis has an append-only volume. Keep provider API keys private; they are stored with the local agent and are never returned by the API.
+
+New agents use the local inference service by default. The Revolution worker reaches it as `http://inference-api:8000` over the shared `local-inference` Docker network. Agent execution streams `POST /v1/chat/completions` tokens into the run activity feed. The inference service's own Celery worker is used for its `/v1/jobs` endpoint, but Revolution agent runs do not depend on it.
+
+## Run the app on the host for development
+
+For host-based development, follow [to_run/README.md](to_run/README.md). That workflow starts the web app and worker in separate terminals and connects them to the Docker PostgreSQL and Redis services.
 
 Custom tools are reusable prompt instructions you define and attach to an agent. The selected instructions are added to each model request. They do not execute code, call arbitrary URLs, or cause external side effects; executable tools should be added later behind explicit permissions and sandboxing.
 

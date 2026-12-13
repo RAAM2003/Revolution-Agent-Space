@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     inference_model: str = "llama-3.2-3b-instruct"
     inference_max_tokens: int = 1024
     inference_job_timeout_seconds: int = 900
+    inference_api_key: str = ""
     inference_auth_cookie: str = ""
     model_1_name: str = "Model One"
     model_1_base_url: str = ""
@@ -29,9 +30,19 @@ class Settings(BaseSettings):
     def models(self) -> list[dict[str, str]]:
         local = [{"id": "local-inference", "name": "Local inference service",
                   "base_url": self.inference_base_url, "model": self.inference_model}]
-        return local + [{"id": str(i), "name": getattr(self, f"model_{i}_name"),
-                 "base_url": getattr(self, f"model_{i}_base_url"), "model": getattr(self, f"model_{i}_model")}
-                for i in range(1, 4)]
+        configured = []
+        for i in range(1, 4):
+            base_url = getattr(self, f"model_{i}_base_url").strip()
+            model = getattr(self, f"model_{i}_model").strip()
+            if not base_url or not model:
+                continue
+            configured.append({
+                "id": f"model-{i}",
+                "name": getattr(self, f"model_{i}_name").strip() or f"Shared model {i}",
+                "base_url": base_url,
+                "model": model,
+            })
+        return local + configured
 
 
 settings = Settings()

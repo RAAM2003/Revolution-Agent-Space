@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 class AgentCreate(BaseModel):
     name: str
     instruction: str
-    provider: str = "custom"
+    provider: str = "local-inference"
     api_key: str = ""
     base_url: str = ""
     model: str = ""

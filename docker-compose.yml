@@ -5,22 +5,103 @@ services:
       POSTGRES_USER: revolution
       POSTGRES_PASSWORD: localdev
       POSTGRES_DB: revolution
-    ports: ["5432:5432"]
-    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U revolution -d revolution"]
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
-    ports: ["6380:6379"]
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://revolution:localdev@db:5432/revolution
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+    volumes:
+      - ./.data:/data
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://revolution:localdev@db:5432/revolution
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+      INFERENCE_BASE_URL: http://inference-api:8000
+    ports:
+      - "127.0.0.1:${APP_PORT:-8001}:8001"
+    volumes:
+      - ./.data:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://revolution:localdev@db:5432/revolution
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+      INFERENCE_BASE_URL: http://inference-api:8000
+    command: ["celery", "-A", "revolution_agent_space.core.queue.celery", "worker", "--loglevel=info"]
+    volumes:
+      - ./.data:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - default
+      - inference
+    restart: unless-stopped
+
   pgadmin:
     image: dpage/pgadmin4:8
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@local.test
       PGADMIN_DEFAULT_PASSWORD: admin
-    ports: ["5050:80"]
-    depends_on: [db]
+    ports:
+      - "127.0.0.1:5050:80"
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["tools"]
+
 volumes:
   postgres-data:
+  redis-data:
+
+networks:
+  inference:
+    name: ${INFERENCE_NETWORK_NAME:-local-inference}
+    external: true

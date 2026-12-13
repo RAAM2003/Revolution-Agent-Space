@@ -1,0 +1,10 @@
+.git
+.venv
+.data
+__pycache__
+*.py[cod]
+*.egg-info
+.env
+.DS_Store
+build
+dist

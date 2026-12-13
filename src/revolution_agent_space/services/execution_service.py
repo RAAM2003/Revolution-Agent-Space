@@ -1,6 +1,9 @@
 import asyncio
+import json
 from datetime import datetime, timezone
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 import httpx
 from openai import AsyncOpenAI
 from revolution_agent_space.core import storage
@@ -45,50 +48,94 @@ def prompt_tool_context(user_id: str, agent: dict) -> str:
     return "\n".join(sections)
 
 
+def _is_inference_endpoint(base_url: str) -> bool:
+    """Recognize the configured inference service, including localhost aliases."""
+    if not base_url:
+        return False
+    configured = urlsplit(base_url)
+    inference = urlsplit(settings.inference_base_url)
+    if not configured.hostname or not inference.hostname:
+        return False
+
+    def effective_port(parsed) -> int | None:
+        try:
+            return parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return None
+
+    same_origin = (
+        configured.scheme == inference.scheme
+        and effective_port(configured) == effective_port(inference)
+        and configured.hostname.lower() == inference.hostname.lower()
+    )
+    loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+    both_loopback = configured.hostname.lower() in loopback_hosts and inference.hostname.lower() in loopback_hosts
+    if not both_loopback:
+        try:
+            both_loopback = ip_address(configured.hostname).is_loopback and ip_address(inference.hostname).is_loopback
+        except ValueError:
+            pass
+    return same_origin or (
+        both_loopback
+        and configured.scheme == inference.scheme
+        and effective_port(configured) == effective_port(inference)
+    )
+
+
 async def _local_inference(agent: dict, todo: dict, run_dir: Path, system_prompt: str) -> str:
-    """Submit a job to the local inference API; its Celery worker runs inference.chat."""
+    """Stream a chat completion from the local inference API and journal each token."""
     base_url = settings.inference_base_url.rstrip("/")
-    headers = {"Cookie": settings.inference_auth_cookie} if settings.inference_auth_cookie else {}
-    timeout = httpx.Timeout(connect=10, read=30, write=10, pool=10)
+    headers = {}
+    if settings.inference_api_key:
+        headers["Authorization"] = f"Bearer {settings.inference_api_key}"
+    elif settings.inference_auth_cookie:
+        headers["Cookie"] = settings.inference_auth_cookie
+    timeout = httpx.Timeout(connect=10, read=None, write=10, pool=10)
     async with httpx.AsyncClient(base_url=base_url, headers=headers, timeout=timeout) as client:
-        response = await client.post("/v1/jobs", json={
+        request = {
             "model": settings.inference_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Work on this task: {todo['text']}\nAgent context: {agent.get('instruction', '')}"},
             ],
             "max_tokens": settings.inference_max_tokens,
-        })
-        response.raise_for_status()
-        job = response.json()
-        job_id = job.get("id")
-        if not job_id:
-            raise RuntimeError("Inference service did not return a job ID")
-        append_event(run_dir, "inference_job_submitted", {"id": job_id, "status": job.get("status", "queued"), "model": settings.inference_model})
+            "stream": True,
+        }
+        chunks: list[str] = []
+        data_lines: list[str] = []
 
-        deadline = asyncio.get_running_loop().time() + settings.inference_job_timeout_seconds
-        last_status = job.get("status")
-        while asyncio.get_running_loop().time() < deadline:
-            if last_status == "completed":
-                result = job.get("result") or {}
-                choices = result.get("choices") or []
-                if not choices:
-                    raise RuntimeError(f"Inference job {job_id} completed without a chat response")
-                return choices[0].get("message", {}).get("content") or ""
-            if last_status == "failed":
-                error = job.get("error") or "Inference job failed without an error message"
-                if isinstance(error, dict):
-                    error = error.get("message") or str(error)
-                raise RuntimeError(str(error))
-            await asyncio.sleep(1)
-            response = await client.get(f"/v1/jobs/{job_id}")
-            response.raise_for_status()
-            job = response.json()
-            current_status = job.get("status", "unknown")
-            if current_status != last_status:
-                append_event(run_dir, "inference_job_status", {"id": job_id, "status": current_status})
-                last_status = current_status
-        raise TimeoutError(f"Inference job {job_id} exceeded the {settings.inference_job_timeout_seconds}s timeout")
+        def consume_sse_data(data: str) -> bool:
+            if data == "[DONE]":
+                return True
+            payload = json.loads(data)
+            if error := payload.get("error"):
+                raise RuntimeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
+            choices = payload.get("choices") or []
+            if choices:
+                token = (choices[0].get("delta") or {}).get("content")
+                if token:
+                    chunks.append(token)
+                    append_event(run_dir, "inference_token", {"todo_id": todo["id"], "text": token})
+            return False
+
+        try:
+            async with asyncio.timeout(settings.inference_job_timeout_seconds):
+                async with client.stream("POST", "/v1/chat/completions", json=request) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+                        elif not line and data_lines:
+                            if consume_sse_data("\n".join(data_lines)):
+                                break
+                            data_lines.clear()
+                    if data_lines:
+                        consume_sse_data("\n".join(data_lines))
+        except TimeoutError as exc:
+            raise TimeoutError(f"Inference stream exceeded the {settings.inference_job_timeout_seconds}s timeout") from exc
+        if not chunks:
+            raise RuntimeError("Inference service completed without any response text")
+        return "".join(chunks)
 
 
 async def _run(user_id: str, agent_id: str, run_id: str) -> None:
@@ -109,7 +156,7 @@ async def _run(user_id: str, agent_id: str, run_id: str) -> None:
         model = model or getattr(settings, f"model_{index}_model")
     use_local_inference = provider == "local-inference" or (
         provider == "custom" and not base_url and not api_key and not model
-    )
+    ) or (provider == "custom" and _is_inference_endpoint(base_url))
     tool_context = prompt_tool_context(user_id, agent)
     system_prompt = agent.get("instruction", "")
     if tool_context:
